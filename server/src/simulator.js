@@ -165,7 +165,7 @@ async function generateSingleBall(matchId = 'demo') {
         `SELECT COALESCE(SUM(CASE WHEN is_wicket THEN 1 ELSE 0 END), 0)::int AS wickets
          FROM balls WHERE match_id = $1 AND innings = $2`,
         [matchId, innings]
-      );
+      );  
 
       if (legalBallsInOver >= 6) {
         overNum += 1;
@@ -177,12 +177,13 @@ async function generateSingleBall(matchId = 'demo') {
           innings = 2;
           overNum = 0;
           legalBallsInOver = 0;
-        } else {
-          await client.query(`DELETE FROM balls WHERE match_id = $1`, [matchId]);
-          innings = 1;
-          overNum = 0;
-          legalBallsInOver = 0;
-        }
+        }  else {
+  await client.query(`DELETE FROM balls WHERE match_id = $1`, [matchId]);
+  nextSeq = 1; // <-- add this line so seq starts cleanly at 1 again
+  innings = 1;
+  overNum = 0;
+  legalBallsInOver = 0;
+}
       }
     }
 

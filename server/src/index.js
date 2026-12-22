@@ -6,7 +6,7 @@ const cors = require('cors');
 const bcrypt = require('bcryptjs');
 const pool = require('./db');
 const { signToken, requireAuth, requireAdmin } = require('./auth');
-const { attachWebSocketServer } = require('./wsHub');
+const { attachWebSocketServer, broadcastToMatch } = require('./wsHub');
 const { startDemoSimulator, generateSingleBall } = require('./simulator');
 
 const app = express();
@@ -167,42 +167,62 @@ app.post('/api/matches/:id/ask', async (req, res) => {
       });
     }
 
-    const resp = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key=${apiKey}`,
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          contents: [
-            {
-              parts: [
-                {
-                  text: `You are Krikbuzz Live's match assistant.
+   const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 8000);
+
+    try {
+      const resp = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key=${apiKey}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          signal: controller.signal,
+          body: JSON.stringify({
+            contents: [
+              {
+                parts: [
+                  {
+                    text: `You are Krikbuzz Live's match assistant.
 Answer the user's question STRICTLY using the verified Match Data JSON below.
 Rules:
-- Never guess, calculate missing stats, or invent any number or event.
-- If the Match Data JSON cannot answer the question, reply exactly: "I cannot answer that from the current match data."
+- Never invent any number, player, or event not present in the Match Data JSON.
+- If asked "who will win" or for a prediction, give a brief lean based strictly on the current score, wickets, and run rate, and note it is only an estimate.
+- Only reply "I cannot answer that from the current match data." if the question is completely unrelated to the match or the JSON has no data at all.
 - Keep the answer concise (1-2 sentences).
-
 Match Data JSON:
 ${JSON.stringify(snapshot)}
 
 Question: ${question}`,
-                },
-              ],
-            },
-          ],
-          generationConfig: { temperature: 0.1, maxOutputTokens: 120 },
-        }),
+                  },
+                ],
+              },
+            ],
+            generationConfig: { temperature: 0.1, maxOutputTokens: 120 },
+          }),
+        }
+      );
+
+      if (!resp.ok) {
+        console.error('Gemini ask HTTP error:', resp.status);
+        return res.json({ answer: `AI is temporarily unavailable (HTTP ${resp.status}).` });
       }
-    );
 
-    const data = await resp.json();
-    const answer =
-      data?.candidates?.[0]?.content?.parts?.[0]?.text?.trim() ||
-      'I cannot answer that from the current match data.';
+      const data = await resp.json();
+      const answer =
+        data?.candidates?.[0]?.content?.parts?.[0]?.text?.trim() ||
+        'I cannot answer that from the current match data.';
 
-    return res.json({ answer });
+      return res.json({ answer });
+    } catch (err) {
+      return res.json({
+        answer:
+          err.name === 'AbortError'
+            ? 'AI took too long to respond. Please try again.'
+            : 'Could not reach AI right now.',
+      });
+    } finally {
+      clearTimeout(timer);
+    }
   } catch (err) {
     console.error('Ask the match error:', err);
     return res.status(500).json({ error: 'Internal server error' });
@@ -242,12 +262,15 @@ async function isMessageAbusive(text) {
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey) return false;
 
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 5000);
   try {
     const resp = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${apiKey}`,
+      `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key=${apiKey}`,
       {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
         body: JSON.stringify({
           contents: [
             {
@@ -262,13 +285,15 @@ async function isMessageAbusive(text) {
         }),
       }
     );
+    if (!resp.ok) return false;
     const data = await resp.json();
-    console.log('Gemini ask status:', resp.status, JSON.stringify(data));
     const verdict = data?.candidates?.[0]?.content?.parts?.[0]?.text?.trim().toUpperCase() || '';
     return verdict.includes('BLOCK');
   } catch (err) {
     console.error('Moderation API error:', err.message);
     return false;
+  } finally {
+    clearTimeout(timer);
   }
 }
 
