@@ -166,7 +166,6 @@ app.post('/api/matches/:id/ask', async (req, res) => {
 
     const apiKey = process.env.GEMINI_API_KEY;
     if (!apiKey) {
-      // Deterministic fallback when no API key is configured
       const topBatter = snapshot.topBatters[0];
       return res.json({
         answer: topBatter
@@ -175,7 +174,7 @@ app.post('/api/matches/:id/ask', async (req, res) => {
       });
     }
 
-   const controller = new AbortController();
+    const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 8000);
 
     try {
@@ -237,16 +236,16 @@ Question: ${question}`,
   }
 });
 
-
 // Fetch real-world live matches from CricketData.org (30s cached)
 app.get('/api/live-matches', async (_req, res) => {
   const data = await fetchLiveMatches();
   return res.json({
-    matches: data.live,      // keeps backward compatibility
+    matches: data.live,
     live: data.live,
     upcoming: data.upcoming,
   });
 });
+
 const server = http.createServer(app);
 attachWebSocketServer(server);
 
@@ -329,7 +328,6 @@ app.post('/api/matches/:id/predictions', requireAuth, async (req, res) => {
     }
     const { current_innings, current_over } = matchRows[0];
 
-    // Lock if the requested over has already started or passed
     if (innNum < current_innings || (innNum === current_innings && overNum <= current_over)) {
       return res.status(400).json({ error: 'Prediction locked: this over has already started' });
     }
@@ -420,8 +418,6 @@ app.post('/api/matches/:id/chat', requireAuth, async (req, res) => {
     return res.status(500).json({ error: 'Internal server error' });
   }
 });
-
-
 
 const PORT = process.env.PORT || 5000;
 server.listen(PORT, () => {

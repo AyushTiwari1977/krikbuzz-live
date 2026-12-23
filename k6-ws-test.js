@@ -2,18 +2,14 @@ import ws from 'k6/ws';
 import { check } from 'k6';
 
 export const options = {
-  vus: 50,         // start safe with 50 concurrent fans (can try 100-200 locally)
+  vus: 50,
   duration: '20s',
 };
 
 export default function () {
- const url = 'ws://localhost:5000/ws?matchId=demo&since=0';
+  const url = 'ws://localhost:5000/ws?matchId=demo';
 
   const res = ws.connect(url, {}, function (socket) {
-    socket.on('open', () => {
-      // keep connection open to receive live ball broadcasts
-    });
-
     socket.on('message', (data) => {
       const msg = JSON.parse(data);
       check(msg, {
