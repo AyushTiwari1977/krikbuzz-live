@@ -1,11 +1,45 @@
 const pool = require('./db');
 const { broadcastToMatch, formatBallEvent } = require('./wsHub');
 
-const BATTERS = ['V. Kohli', 'R. Sharma', 'S. Gill', 'S. Yadav', 'H. Pandya', 'R. Jadeja'];
-const BOWLERS = ['M. Starc', 'P. Cummins', 'J. Hazlewood', 'A. Zampa', 'G. Maxwell'];
-const WICKET_TYPES = ['caught', 'bowled', 'lbw', 'run out'];
+const TEAMS = {
+  1: {
+    name: 'IND',
+    batters: [
+      'R. Sharma', 'S. Gill', 'V. Kohli', 'S. Yadav', 'H. Pandya',
+      'R. Jadeja', 'A. Patel', 'K. Yadav', 'M. Siraj', 'J. Bumrah', 'A. Singh',
+    ],
+    bowlers: ['M. Starc', 'P. Cummins', 'J. Hazlewood', 'A. Zampa', 'G. Maxwell'],
+  },
+  2: {
+    name: 'AUS',
+    batters: [
+      'T. Head', 'M. Marsh', 'S. Smith', 'G. Maxwell', 'M. Stoinis',
+      'J. Inglis', 'P. Cummins', 'M. Starc', 'A. Zampa', 'J. Hazlewood', 'N. Ellis',
+    ],
+    bowlers: ['J. Bumrah', 'M. Siraj', 'A. Singh', 'H. Pandya', 'R. Jadeja'],
+  },
+};
 
+const WICKET_TYPES = ['caught', 'bowled', 'lbw', 'run out'];
 const TOTAL_OVERS_PER_INNINGS = 5;
+
+let matchState = {
+  innings: 1,
+  strikerIdx: 0,
+  nonStrikerIdx: 1,
+  nextBatterIdx: 2,
+  bowlerIdx: 0,
+};
+
+function resetMatchState(innings = 1) {
+  matchState = {
+    innings,
+    strikerIdx: 0,
+    nonStrikerIdx: 1,
+    nextBatterIdx: 2,
+    bowlerIdx: 0,
+  };
+}
 
 function pickRandom(arr) {
   return arr[Math.floor(Math.random() * arr.length)];
@@ -13,13 +47,13 @@ function pickRandom(arr) {
 
 function rollDelivery() {
   const r = Math.random();
-  if (r < 0.08) return { isLegal: false, runsOffBat: 0, extras: 1, extraType: 'wide', isWicket: false, wicketType: null };
-  if (r < 0.12) return { isLegal: false, runsOffBat: 1, extras: 1, extraType: 'noball', isWicket: false, wicketType: null };
-  if (r < 0.20) return { isLegal: true, runsOffBat: 0, extras: 0, extraType: null, isWicket: true, wicketType: pickRandom(WICKET_TYPES) };
-  if (r < 0.40) return { isLegal: true, runsOffBat: 0, extras: 0, extraType: null, isWicket: false, wicketType: null };
-  if (r < 0.65) return { isLegal: true, runsOffBat: 1, extras: 0, extraType: null, isWicket: false, wicketType: null };
-  if (r < 0.78) return { isLegal: true, runsOffBat: 2, extras: 0, extraType: null, isWicket: false, wicketType: null };
-  if (r < 0.91) return { isLegal: true, runsOffBat: 4, extras: 0, extraType: null, isWicket: false, wicketType: null };
+  if (r < 0.06) return { isLegal: false, runsOffBat: 0, extras: 1, extraType: 'wide', isWicket: false, wicketType: null };
+  if (r < 0.09) return { isLegal: false, runsOffBat: 1, extras: 1, extraType: 'noball', isWicket: false, wicketType: null };
+  if (r < 0.16) return { isLegal: true, runsOffBat: 0, extras: 0, extraType: null, isWicket: true, wicketType: pickRandom(WICKET_TYPES) };
+  if (r < 0.36) return { isLegal: true, runsOffBat: 0, extras: 0, extraType: null, isWicket: false, wicketType: null };
+  if (r < 0.62) return { isLegal: true, runsOffBat: 1, extras: 0, extraType: null, isWicket: false, wicketType: null };
+  if (r < 0.76) return { isLegal: true, runsOffBat: 2, extras: 0, extraType: null, isWicket: false, wicketType: null };
+  if (r < 0.90) return { isLegal: true, runsOffBat: 4, extras: 0, extraType: null, isWicket: false, wicketType: null };
   return { isLegal: true, runsOffBat: 6, extras: 0, extraType: null, isWicket: false, wicketType: null };
 }
 
@@ -82,6 +116,9 @@ async function generateAsyncCommentary(matchId, ballRow) {
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey) return;
 
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 5000);
+
   try {
     const ballSummary = JSON.stringify({
       innings: ballRow.innings,
@@ -96,10 +133,11 @@ async function generateAsyncCommentary(matchId, ballRow) {
     });
 
     const resp = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key=${apiKey}`,
+      `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=${apiKey}`,
       {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
         body: JSON.stringify({
           contents: [
             {
@@ -114,6 +152,8 @@ async function generateAsyncCommentary(matchId, ballRow) {
         }),
       }
     );
+
+    if (!resp.ok) return;
     const data = await resp.json();
     const line = data?.candidates?.[0]?.content?.parts?.[0]?.text?.trim();
     if (!line) return;
@@ -130,11 +170,11 @@ async function generateAsyncCommentary(matchId, ballRow) {
       commentary: line,
     });
   } catch (err) {
-    // Non-fatal: deterministic fallback commentary is already stored and sent
     console.error('AI commentary error:', err.message);
+  } finally {
+    clearTimeout(timer);
   }
 }
-
 
 async function generateSingleBall(matchId = 'demo') {
   const client = await pool.connect();
@@ -149,49 +189,60 @@ async function generateSingleBall(matchId = 'demo') {
     const last = lastRows[0];
     let nextSeq = last ? last.seq + 1 : 1;
     let innings = last ? last.innings : 1;
-    let overNum = last ? last.over_num : 0;
+    let overNum = 0;
     let legalBallsInOver = 0;
 
     if (last) {
-      const { rows: overStats } = await client.query(
-        `SELECT COUNT(*)::int AS legal_count
+      const { rows: innStats } = await client.query(
+        `SELECT
+           COALESCE(SUM(CASE WHEN is_legal THEN 1 ELSE 0 END), 0)::int AS legal_balls,
+           COALESCE(SUM(CASE WHEN is_wicket THEN 1 ELSE 0 END), 0)::int AS wickets
          FROM balls
-         WHERE match_id = $1 AND innings = $2 AND over_num = $3 AND is_legal = TRUE`,
-        [matchId, innings, overNum]
-      );
-      legalBallsInOver = overStats[0].legal_count;
-
-      const { rows: innWickets } = await client.query(
-        `SELECT COALESCE(SUM(CASE WHEN is_wicket THEN 1 ELSE 0 END), 0)::int AS wickets
-         FROM balls WHERE match_id = $1 AND innings = $2`,
+         WHERE match_id = $1 AND innings = $2`,
         [matchId, innings]
-      );  
+      );
 
-      if (legalBallsInOver >= 6) {
-        overNum += 1;
-        legalBallsInOver = 0;
-      }
+      const totalLegalBalls = innStats[0].legal_balls;
+      const totalWickets = innStats[0].wickets;
 
-      if (overNum >= TOTAL_OVERS_PER_INNINGS || innWickets[0].wickets >= 10) {
+      overNum = Math.floor(totalLegalBalls / 6);
+      legalBallsInOver = totalLegalBalls % 6;
+
+      // Switch innings or reset match when overs complete or 10 wickets fall
+      if (totalLegalBalls >= TOTAL_OVERS_PER_INNINGS * 6 || totalWickets >= 10) {
         if (innings === 1) {
           innings = 2;
           overNum = 0;
           legalBallsInOver = 0;
-        }  else {
-  await client.query(`DELETE FROM balls WHERE match_id = $1`, [matchId]);
-  nextSeq = 1; // <-- add this line so seq starts cleanly at 1 again
-  innings = 1;
-  overNum = 0;
-  legalBallsInOver = 0;
-}
+          resetMatchState(2);
+          console.log(`[Simulator] Innings 1 ended (${totalWickets} wkts). Starting Innings 2.`);
+        } else {
+          await client.query(`DELETE FROM balls WHERE match_id = $1`, [matchId]);
+          nextSeq = 1;
+          innings = 1;
+          overNum = 0;
+          legalBallsInOver = 0;
+          resetMatchState(1);
+          console.log('[Simulator] Match ended! Resetting Demo T5.');
+        }
       }
+    } else {
+      resetMatchState(1);
     }
+
+    // Keep in-memory state aligned with the current innings
+    if (matchState.innings !== innings) {
+      resetMatchState(innings);
+    }
+
+    const battingOrder = TEAMS[innings].batters;
+    const bowlingOrder = TEAMS[innings].bowlers;
+    const batter = battingOrder[matchState.strikerIdx] || battingOrder[battingOrder.length - 1];
+    const bowler = bowlingOrder[matchState.bowlerIdx % bowlingOrder.length];
 
     const d = rollDelivery();
     const ballInOver = d.isLegal ? legalBallsInOver + 1 : legalBallsInOver;
     const totalRuns = d.runsOffBat + d.extras;
-    const batter = pickRandom(BATTERS);
-    const bowler = pickRandom(BOWLERS);
 
     const fallbackCommentary = d.isWicket
       ? `OUT! ${bowler} strikes — ${batter} is ${d.wicketType}.`
@@ -226,13 +277,24 @@ async function generateSingleBall(matchId = 'demo') {
 
     await client.query('COMMIT');
 
+    // Advance real cricket state after commit
+    if (d.isWicket) {
+      matchState.strikerIdx = matchState.nextBatterIdx;
+      matchState.nextBatterIdx += 1;
+    } else if (d.runsOffBat % 2 === 1) {
+      [matchState.strikerIdx, matchState.nonStrikerIdx] = [matchState.nonStrikerIdx, matchState.strikerIdx];
+    }
+
+    if (d.isLegal && ballInOver === 6) {
+      [matchState.strikerIdx, matchState.nonStrikerIdx] = [matchState.nonStrikerIdx, matchState.strikerIdx];
+      matchState.bowlerIdx += 1;
+      scoreCompletedOver(matchId, innings, overNum);
+    }
+
     const ballRow = inserted[0];
     broadcastToMatch(matchId, formatBallEvent(ballRow));
     generateAsyncCommentary(matchId, ballRow);
-    if (d.isLegal && ballInOver === 6) {
-  scoreCompletedOver(matchId, innings, overNum);
-}
-    console.log(`[Ball #${ballRow.seq}] Inn ${innings} Ov ${overNum}.${ballInOver} | ${ballRow.commentary}`);
+    console.log(`[Ball #${ballRow.seq}] ${TEAMS[innings].name} Inn ${innings} Ov ${overNum}.${ballInOver} | ${ballRow.commentary}`);
     return ballRow;
   } catch (err) {
     await client.query('ROLLBACK');

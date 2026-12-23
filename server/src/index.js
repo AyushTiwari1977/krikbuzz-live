@@ -143,12 +143,20 @@ app.post('/api/matches/:id/ask', async (req, res) => {
       ),
     ]);
 
+    const TOTAL_OVERS_PER_INNINGS = id === 'demo' ? 5 : null;
+
     const snapshot = {
       matchId: id,
+      matchFormat: id === 'demo' ? 'T5 (5 overs per innings)' : 'Live match',
+      totalOversPerInnings: TOTAL_OVERS_PER_INNINGS,
       inningsSummary: scoreRes.rows.map((r) => ({
         innings: r.innings,
         score: `${r.runs}/${r.wickets}`,
-        overs: `${Math.floor(r.legal_balls / 6)}.${r.legal_balls % 6}`,
+        oversBowled: `${Math.floor(r.legal_balls / 6)}.${r.legal_balls % 6}`,
+        ballsRemaining:
+          TOTAL_OVERS_PER_INNINGS !== null
+            ? Math.max(0, TOTAL_OVERS_PER_INNINGS * 6 - r.legal_balls)
+            : null,
         runRate: r.legal_balls > 0 ? Number(((r.runs * 6) / r.legal_balls).toFixed(2)) : 0,
       })),
       topBatters: battersRes.rows,
