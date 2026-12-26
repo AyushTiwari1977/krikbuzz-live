@@ -10,7 +10,22 @@ const { attachWebSocketServer, broadcastToMatch } = require('./wsHub');
 const { startDemoSimulator, generateSingleBall } = require('./simulator');
 
 const app = express();
-app.use(cors({ origin: process.env.CLIENT_ORIGIN || '*' }));
+const allowedOrigins = [
+  'http://localhost:5173',
+  'https://your-vercel-app.vercel.app', // replace with your real Vercel URL
+];
+
+app.use(
+  cors({
+    origin: (origin, callback) => {
+      if (!origin || allowedOrigins.includes(origin)) {
+        return callback(null, true);
+      }
+      return callback(new Error(`CORS blocked for origin: ${origin}`));
+    },
+    credentials: true,
+  })
+);
 app.use(express.json());
 
 app.get('/api/health', (_req, res) => {
@@ -96,7 +111,6 @@ app.post('/api/matches/:id/simulate', requireAuth, requireAdmin, async (req, res
   return res.status(201).json({ ball });
 });
 
-// Required contract: Grounded "Ask the match"
 app.post('/api/matches/:id/ask', async (req, res) => {
   const { id } = req.params;
   const question = (req.body?.question || '').trim();
@@ -105,7 +119,6 @@ app.post('/api/matches/:id/ask', async (req, res) => {
   }
 
   try {
-    // 1. Pull exact, verified stats from Postgres
     const [scoreRes, battersRes, bowlersRes, recentRes] = await Promise.all([
       pool.query(
         `SELECT innings,
@@ -236,7 +249,6 @@ Question: ${question}`,
   }
 });
 
-// Fetch real-world live matches from CricketData.org (30s cached)
 app.get('/api/live-matches', async (_req, res) => {
   const data = await fetchLiveMatches();
   return res.json({
@@ -246,10 +258,336 @@ app.get('/api/live-matches', async (_req, res) => {
   });
 });
 
+// In-memory store for Highlightly live match snapshots & ball-by-ball diff feed
+const prevExternalSnapshots = new Map();
+const externalLiveFeed = new Map(); // matchId -> array of recent events
+
+function parseOversParts(oversStr) {
+  const num = parseFloat(String(oversStr || '').replace(/[^\d.]/g, '')) || 0;
+  const over = Math.floor(num);
+  const ballInOver = Math.min(6, Math.round((num - over) * 10));
+  return { over, ballInOver };
+}
+
+function buildUpdateEvent(m, runsDiff, wicketsDiff) {
+  const lastInn = m.away?.score ? m.away : m.home;
+  const { over, ballInOver } = parseOversParts(lastInn?.info);
+  const oversLabel = lastInn?.info || `${over}.${ballInOver} ov`;
+
+  let commentary = `Live update: ${lastInn?.name} ${lastInn?.score} (${oversLabel}). ${m.report || m.status}`;
+  if (wicketsDiff > 0) {
+    commentary = `WICKET! ${lastInn?.name} lose a wicket at ${oversLabel} — now ${lastInn?.score}. ${m.report || ''}`;
+  } else if (runsDiff >= 6) {
+    commentary = `SIX! Massive hit — +${runsDiff} runs for ${lastInn?.name} (${oversLabel}). ${m.report || ''}`;
+  } else if (runsDiff === 4) {
+    commentary = `FOUR! Boundary added for ${lastInn?.name} at ${oversLabel}.`;
+  } else if (runsDiff > 0) {
+    commentary = `${runsDiff} run${runsDiff > 1 ? 's' : ''} added — ${lastInn?.name} ${lastInn?.score} (${oversLabel}).`;
+  }
+
+  return {
+    type: 'external_ball',
+    seq: Date.now() + Math.floor(Math.random() * 1000),
+    matchId: String(m.id),
+    over,
+    ballInOver,
+    isLegal: true,
+    runsOffBat: Math.max(0, runsDiff),
+    totalRuns: Math.max(0, runsDiff),
+    isWicket: wicketsDiff > 0,
+    extraType: null,
+    batter: lastInn?.name || m.home?.name,
+    bowler: 'Live Feed',
+    commentary,
+  };
+}
+
+async function generateExternalCommentary(match, event, scoreLabel, oversLabel) {
+  const apiKey = process.env.GEMINI_API_KEY;
+  if (!apiKey) return event.commentary;
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 5000);
+  try {
+    const teamA = match.home?.name || 'Home';
+    const teamB = match.away?.name || 'Away';
+    const resp = await fetch(
+      `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key=${apiKey}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
+        body: JSON.stringify({
+          contents: [
+            {
+              parts: [
+                {
+                  text: `Write one energetic, broadcast-style cricket commentary line (max 1-2 sentences) for ${teamA} vs ${teamB}.
+Event: ${event.isWicket ? 'WICKET fell!' : event.runsOffBat >= 6 ? 'SIX!' : event.runsOffBat === 4 ? 'FOUR!' : `+${event.totalRuns} run(s)`}.
+Current score: ${scoreLabel} (${oversLabel}). Status: ${match.report || match.status}.`,
+                },
+              ],
+            },
+          ],
+          generationConfig: { temperature: 0.3, maxOutputTokens: 90 },
+        }),
+      }
+    );
+    if (!resp.ok) return event.commentary;
+    const data = await resp.json();
+    return (
+      data?.candidates?.[0]?.content?.parts?.[0]?.text?.trim() ||
+      event.commentary
+    );
+  } catch {
+    return event.commentary;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function recordExternalDiffs(matches) {
+  for (const m of matches) {
+    if (m.status !== 'In play') continue;
+    const matchId = String(m.id);
+    const teamA = m.home?.name || 'Home';
+    const teamB = m.away?.name || 'Away';
+    const matchTitle = `${teamA} vs ${teamB}`;
+    const lastInn = m.away?.score ? m.away : m.home;
+    if (!lastInn?.score) continue;
+
+    const inningsNum = m.away?.score ? 2 : 1;
+    const [runsStr, wktsStr = '0'] = String(lastInn.score).split('/');
+    const current = {
+      runs: Number(runsStr) || 0,
+      wickets: Number(wktsStr) || 0,
+      overs: lastInn.info || '',
+    };
+    const { over } = parseOversParts(current.overs);
+
+    // 1. Ensure the real match exists in Postgres `matches` table
+    try {
+      await pool.query(
+        `INSERT INTO matches (id, title, team_a, team_b, current_innings, current_over)
+         VALUES ($1, $2, $3, $4, $5, $6)
+         ON CONFLICT (id) DO UPDATE
+         SET title = EXCLUDED.title,
+             team_a = EXCLUDED.team_a,
+             team_b = EXCLUDED.team_b,
+             current_innings = EXCLUDED.current_innings,
+             current_over = EXCLUDED.current_over`,
+        [matchId, matchTitle, teamA, teamB, inningsNum, over]
+      );
+    } catch (err) {
+      console.error('External match upsert error:', err.message);
+    }
+
+    const prev = prevExternalSnapshots.get(matchId);
+    const isSeed = !prev;
+    const runsDiff = prev ? current.runs - prev.runs : 0;
+    const wicketsDiff = prev ? current.wickets - prev.wickets : 0;
+    const oversChanged = prev ? current.overs !== prev.overs : false;
+
+    if (isSeed || runsDiff > 0 || wicketsDiff > 0 || oversChanged) {
+      const event = buildUpdateEvent(
+        m,
+        Math.max(0, runsDiff),
+        Math.max(0, wicketsDiff)
+      );
+
+      // 2. Persist the event into Postgres `balls` table
+      try {
+        const { rows: seqRows } = await pool.query(
+          `SELECT COALESCE(MAX(seq), 0)::int AS max_seq FROM balls WHERE match_id = $1`,
+          [matchId]
+        );
+        const nextSeq = seqRows[0].max_seq + 1;
+
+        await pool.query(
+          `INSERT INTO balls (
+             match_id, seq, innings, over_num, ball_in_over,
+             is_legal, runs_off_bat, total_runs, is_wicket,
+             extra_type, batter, bowler, commentary
+           ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`,
+          [
+            matchId,
+            nextSeq,
+            inningsNum,
+            event.over,
+            event.ballInOver,
+            event.isLegal,
+            event.runsOffBat,
+            event.totalRuns,
+            event.isWicket,
+            event.extraType,
+            event.batter,
+            event.bowler,
+            event.commentary,
+          ]
+        );
+        event.seq = nextSeq;
+
+        // Generate & persist AI commentary without blocking the poller
+        const scoreLabel = `${lastInn.name} ${lastInn.score}`;
+        const oversLabel = lastInn.info || `${event.over}.${event.ballInOver} ov`;
+        generateExternalCommentary(m, event, scoreLabel, oversLabel).then(async (aiText) => {
+          if (!aiText || aiText === event.commentary) return;
+          try {
+            await pool.query(
+              `UPDATE balls SET commentary = $1 WHERE match_id = $2 AND seq = $3`,
+              [aiText, matchId, nextSeq]
+            );
+            broadcastToMatch(matchId, {
+              type: 'commentary_update',
+              matchId,
+              seq: nextSeq,
+              commentary: aiText,
+            });
+          } catch (err) {
+            console.error('External AI commentary update error:', err.message);
+          }
+        });
+      } catch (err) {
+        console.error('External ball insert error:', err.message);
+      }
+
+      // 3. Keep in-memory cache + push over WebSocket
+      const list = externalLiveFeed.get(matchId) || [];
+      externalLiveFeed.set(matchId, [event, ...list].slice(0, 300));
+      prevExternalSnapshots.set(matchId, current);
+
+      if (!isSeed) {
+        broadcastToMatch(matchId, event);
+      }
+    }
+  }
+}
+
+const HIGHLIGHTLY_BASE = 'https://cricket.highlightly.net';
+const CACHE_TTL_MS = 30 * 1000; // 30 seconds for faster live updates
+const cache = {
+  matches: { data: null, expiresAt: 0, date: '' },
+};
+
+app.get('/api/external/matches', async (req, res) => {
+  try {
+    const apiKey = process.env.HIGHLIGHTLY_API_KEY;
+    if (!apiKey) {
+      return res.status(500).json({ error: 'HIGHLIGHTLY_API_KEY is missing' });
+    }
+
+    const date = req.query.date || new Date().toISOString().slice(0, 10);
+
+    if (
+      cache.matches.data &&
+      cache.matches.date === date &&
+      Date.now() < cache.matches.expiresAt
+    ) {
+      return res.json({ ...cache.matches.data, cached: true });
+    }
+
+    const response = await fetch(
+      `${HIGHLIGHTLY_BASE}/matches?date=${encodeURIComponent(date)}&limit=100`,
+      { headers: { 'x-rapidapi-key': apiKey } }
+    );
+
+    if (!response.ok) {
+      const text = await response.text();
+      return res.status(response.status).json({ error: 'Highlightly error', details: text });
+    }
+
+    const json = await response.json();
+    const matches = (json.data || []).map((m) => ({
+      id: m.id,
+      format: m.format,
+      league: m.league?.name || '',
+      venue: m.venue?.name || '',
+      startTime: m.startTime,
+      status: m.state?.description || 'Scheduled',
+      report: m.state?.report || '',
+      home: {
+        name: m.homeTeam?.name,
+        abbr: m.homeTeam?.abbreviation,
+        logo: m.homeTeam?.logo,
+        score: m.state?.teams?.home?.score,
+        info: m.state?.teams?.home?.info,
+      },
+      away: {
+        name: m.awayTeam?.name,
+        abbr: m.awayTeam?.abbreviation,
+        logo: m.awayTeam?.logo,
+        score: m.state?.teams?.away?.score,
+        info: m.state?.teams?.away?.info,
+      },
+    }));
+
+    matches.sort((a, b) => (a.status === 'In play' ? -1 : b.status === 'In play' ? 1 : 0));
+
+    await recordExternalDiffs(matches);
+
+    // Push fresh scoreboard state instantly to all connected WebSocket clients
+    for (const m of matches) {
+      if (m.status === 'In play') {
+        broadcastToMatch(String(m.id), { type: 'match_update', match: m });
+      }
+    }
+
+    const payload = { date, count: matches.length, matches };
+    cache.matches = { data: payload, expiresAt: Date.now() + CACHE_TTL_MS, date };
+
+    res.json({ ...payload, cached: false });
+  } catch (err) {
+    console.error('External matches error:', err.message);
+    res.status(500).json({ error: 'Failed to fetch live matches' });
+  }
+});
+
+app.get('/api/external/matches/:id/feed', async (req, res) => {
+  const matchId = String(req.params.id);
+  try {
+    const { rows } = await pool.query(
+      `SELECT match_id AS "matchId", seq, innings,
+              over_num AS over, ball_in_over AS "ballInOver",
+              is_legal AS "isLegal", runs_off_bat AS "runsOffBat",
+              total_runs AS "totalRuns", is_wicket AS "isWicket",
+              extra_type AS "extraType", batter, bowler, commentary
+       FROM balls
+       WHERE match_id = $1
+       ORDER BY seq DESC
+       LIMIT 300`,
+      [matchId]
+    );
+    return res.json({ matchId, events: rows });
+  } catch (err) {
+    console.error('External feed DB error:', err.message);
+    return res.json({ matchId, events: externalLiveFeed.get(matchId) || [] });
+  }
+});
+
+app.get('/api/external/matches/:id', async (req, res) => {
+  try {
+    const apiKey = process.env.HIGHLIGHTLY_API_KEY;
+    if (!apiKey) return res.status(500).json({ error: 'HIGHLIGHTLY_API_KEY is missing' });
+
+    const response = await fetch(`${HIGHLIGHTLY_BASE}/matches/${encodeURIComponent(req.params.id)}`, {
+      headers: { 'x-rapidapi-key': apiKey },
+    });
+
+    if (!response.ok) {
+      const text = await response.text();
+      return res.status(response.status).json({ error: 'Highlightly error', details: text });
+    }
+
+    const data = await response.json();
+    res.json(data);
+  } catch (err) {
+    res.status(500).json({ error: 'Failed to fetch match details' });
+  }
+});
+
 const server = http.createServer(app);
 attachWebSocketServer(server);
 
-// In-memory sliding window rate limit: 5 messages per 10 seconds per user
 const chatRateMap = new Map();
 function isChatRateLimited(userId) {
   const now = Date.now();
@@ -261,7 +599,6 @@ function isChatRateLimited(userId) {
   return false;
 }
 
-// Fast binary AI moderation with keyword fallback so it never hangs
 async function isMessageAbusive(text) {
   const blocked = /\b(idiot|stupid|hate|kill|abuse|fuck|shit|bastard)\b/i;
   if (blocked.test(text)) return true;
@@ -304,7 +641,6 @@ async function isMessageAbusive(text) {
   }
 }
 
-// Required contract: Submit prediction (locked once over starts, 1 per fan per over)
 app.post('/api/matches/:id/predictions', requireAuth, async (req, res) => {
   const { id } = req.params;
   const { innings, over, bucket } = req.body || {};
@@ -348,7 +684,6 @@ app.post('/api/matches/:id/predictions', requireAuth, async (req, res) => {
   }
 });
 
-// Required contract: Live leaderboard
 app.get('/api/matches/:id/leaderboard', async (req, res) => {
   const { id } = req.params;
   try {
@@ -371,7 +706,6 @@ app.get('/api/matches/:id/leaderboard', async (req, res) => {
   }
 });
 
-// Fetch recent chat history
 app.get('/api/matches/:id/chat', async (req, res) => {
   try {
     const { rows } = await pool.query(
@@ -389,7 +723,6 @@ app.get('/api/matches/:id/chat', async (req, res) => {
   }
 });
 
-// Required contract: Realtime fan chat with rate limit + AI moderation (HTTP 422 on abuse)
 app.post('/api/matches/:id/chat', requireAuth, async (req, res) => {
   const { id } = req.params;
   const text = (req.body?.text || '').trim();
@@ -420,7 +753,14 @@ app.post('/api/matches/:id/chat', requireAuth, async (req, res) => {
 });
 
 const PORT = process.env.PORT || 5000;
+const DEMO_INTERVAL_MS = 4500; // Snappy 4.5s per ball for Demo simulator
+
 server.listen(PORT, () => {
   console.log(`Krikbuzz Live API listening on http://localhost:${PORT}`);
-  startDemoSimulator(3000);
+  startDemoSimulator(DEMO_INTERVAL_MS);
+
+  // Single server-side poller aligned with CACHE_TTL_MS (30s)
+  setInterval(() => {
+    fetch(`http://localhost:${PORT}/api/external/matches`).catch(() => {});
+  }, CACHE_TTL_MS);
 });

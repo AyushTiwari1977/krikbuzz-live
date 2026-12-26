@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   Calendar,
+  Globe,
   LogIn,
   LogOut,
   MessageSquare,
@@ -11,8 +12,12 @@ import {
   X,
 } from 'lucide-react';
 import { api, getStoredUser, setAuth } from './api';
+import RealMatches from './pages/RealMatches';
 
 const DEMO_MATCH_ID = 'demo';
+const API_BASE = import.meta.env.VITE_API_URL || 'http://localhost:5000';
+const POLL_INTERVAL_MS = 30 * 1000;
+const LAST_MATCH_KEY = 'krikbuzz_last_live_match';
 
 function ballBadge(b) {
   if (b.is_wicket || b.isWicket) return { label: 'W', cls: 'wicket' };
@@ -53,6 +58,67 @@ function formatStartTime(dt) {
   });
 }
 
+function parseOversToOverBall(oversStr) {
+  const num = parseFloat(String(oversStr || '').replace(/[^\d.]/g, '')) || 0;
+  const over = Math.floor(num);
+  const ballInOver = Math.min(6, Math.round((num - over) * 10));
+  return { over, ballInOver, raw: num };
+}
+
+function mapHighlightlyMatch(m) {
+  const score = [];
+  if (m.home?.score) {
+    const [runs, wickets = '0'] = String(m.home.score).split('/');
+    score.push({
+      inning: m.home.name,
+      runs: Number(runs) || 0,
+      wickets: Number(wickets) || 0,
+      overs: m.home.info || '',
+    });
+  }
+  if (m.away?.score) {
+    const [runs, wickets = '0'] = String(m.away.score).split('/');
+    score.push({
+      inning: m.away.name,
+      runs: Number(runs) || 0,
+      wickets: Number(wickets) || 0,
+      overs: m.away.info || '',
+    });
+  }
+
+  return {
+    id: String(m.id),
+    name: `${m.home?.name || 'Home'} vs ${m.away?.name || 'Away'}`,
+    teams: [m.home?.name || 'Home', m.away?.name || 'Away'],
+    venue: m.venue || '',
+    league: m.league || '',
+    format: m.format || '',
+    status: m.report || m.status || 'Scheduled',
+    rawStatus: m.status || 'Scheduled',
+    dateTimeGMT: m.startTime,
+    matchStarted:
+      m.status === 'In play' || m.status === 'Stumps' || m.status === 'Finished',
+    matchEnded: m.status === 'Finished',
+    score,
+  };
+}
+
+function buildFallbackCommentary(match, runsDiff, wicketsDiff, oversLabel) {
+  if (wicketsDiff > 0) {
+    return `WICKET! ${match.name} — breakthrough at ${oversLabel}. ${match.status}`;
+  }
+  if (runsDiff >= 6) {
+    return `SIX! Massive strike in ${match.name} (+${runsDiff} runs at ${oversLabel}). ${match.status}`;
+  }
+  if (runsDiff === 4) {
+    return `FOUR! Cleanly struck to the boundary in ${match.name} at ${oversLabel}.`;
+  }
+  if (runsDiff > 0) {
+    return `${runsDiff} run${runsDiff > 1 ? 's' : ''} added in ${match.name} (${oversLabel}). ${match.status}`;
+  }
+  return `Live update for ${match.name} (${oversLabel}): ${match.status}`;
+}
+
 export default function App() {
   const [user, setUser] = useState(() => getStoredUser());
   const [showAuthModal, setShowAuthModal] = useState(false);
@@ -69,9 +135,26 @@ export default function App() {
 
   const [liveMatches, setLiveMatches] = useState([]);
   const [upcomingMatches, setUpcomingMatches] = useState([]);
-  const [selectedMatch, setSelectedMatch] = useState(null); // null = demo simulator
+  const [selectedMatch, setSelectedMatch] = useState(() => {
+    try {
+      const saved = localStorage.getItem(LAST_MATCH_KEY);
+      return saved ? JSON.parse(saved) : null;
+    } catch {
+      return null;
+    }
+  });
+  const [matchesLoaded, setMatchesLoaded] = useState(false);
+  const [forceDemo, setForceDemo] = useState(false);
 
-  const activeMatchId = selectedMatch ? selectedMatch.id : DEMO_MATCH_ID;
+  const prevSnapshotsRef = useRef({});
+  const [aiFeedByMatch, setAiFeedByMatch] = useState({});
+  const [aiCommentBusy, setAiCommentBusy] = useState(false);
+
+  const activeMatchId = selectedMatch
+    ? selectedMatch.id
+    : forceDemo || (matchesLoaded && liveMatches.length === 0)
+    ? DEMO_MATCH_ID
+    : null;
 
   const [selectedBucket, setSelectedBucket] = useState('6-10');
   const [predStatus, setPredStatus] = useState({ type: '', text: '' });
@@ -87,31 +170,209 @@ export default function App() {
   const wsRef = useRef(null);
 
   const refreshLeaderboard = (matchId = activeMatchId) => {
+    if (!matchId) return;
     api.getLeaderboard(matchId).then((d) => setLeaderboard(d.leaderboard || [])).catch(() => {});
   };
 
-  // Poll real live & upcoming matches every 5 minutes
+  const generateAiCommentaryForEvent = async (match, eventSeq, promptText, fallbackText) => {
+    try {
+      const res = await api.askMatch(match.id, promptText);
+      const aiText = res?.answer || fallbackText;
+      setAiFeedByMatch((prev) => ({
+        ...prev,
+        [match.id]: (prev[match.id] || []).map((item) =>
+          item.seq === eventSeq ? { ...item, commentary: aiText, isAi: true } : item
+        ),
+      }));
+    } catch {
+      setAiFeedByMatch((prev) => ({
+        ...prev,
+        [match.id]: (prev[match.id] || []).map((item) =>
+          item.seq === eventSeq ? { ...item, commentary: fallbackText } : item
+        ),
+      }));
+    }
+  };
+
+  const handleGenerateAiCommentary = async () => {
+    if (!selectedMatch) return;
+    setAiCommentBusy(true);
+    const lastInn = selectedMatch.score?.[selectedMatch.score.length - 1];
+    const { over, ballInOver } = parseOversToOverBall(lastInn?.overs);
+    const seq = Date.now();
+    const scoreSummary = (selectedMatch.score || [])
+      .map((s) => `${s.inning}: ${s.runs}/${s.wickets} (${s.overs || '0 ov'})`)
+      .join(' | ');
+
+    const fallback = `${selectedMatch.name} — ${scoreSummary}. ${selectedMatch.status}`;
+    const eventItem = {
+      seq,
+      innings: selectedMatch.score?.length || 1,
+      over,
+      ballInOver,
+      isLegal: true,
+      runsOffBat: 0,
+      totalRuns: 0,
+      isWicket: false,
+      extraType: null,
+      batter: lastInn?.inning || selectedMatch.teams[0],
+      bowler: 'AI Commentary',
+      commentary: 'Generating live AI commentary…',
+      isAi: false,
+    };
+
+    setAiFeedByMatch((prev) => ({
+      ...prev,
+      [selectedMatch.id]: [eventItem, ...(prev[selectedMatch.id] || [])].slice(0, 300),
+    }));
+
+    const prompt = `Write one energetic, broadcast-style live cricket commentary line (1-2 sentences) for ${selectedMatch.name}. Current score: ${scoreSummary}. Match status: ${selectedMatch.status}.`;
+    await generateAiCommentaryForEvent(selectedMatch, seq, prompt, fallback);
+    setAiCommentBusy(false);
+  };
+
+  // Visibility-aware polling every 30 seconds
   useEffect(() => {
-    const load = () =>
-      api.getLiveMatches()
+    const load = () => {
+      if (document.hidden) return;
+      fetch(`${API_BASE}/api/external/matches`)
+        .then((r) => {
+          if (!r.ok) throw new Error(`HTTP ${r.status}`);
+          return r.json();
+        })
         .then((d) => {
-          const live = d.live || d.matches || [];
-          const upcoming = d.upcoming || [];
+          const mapped = (d.matches || []).map(mapHighlightlyMatch);
+          const live = mapped.filter((m) => m.matchStarted && !m.matchEnded);
+          const upcoming = mapped.filter((m) => !m.matchStarted);
+
           setLiveMatches(live);
           setUpcomingMatches(upcoming);
-          setSelectedMatch((prev) => {
-            if (!prev) return null;
-            return live.find((m) => m.id === prev.id) || upcoming.find((m) => m.id === prev.id) || prev;
-          });
-        })
-        .catch(() => {});
-    load();
-    const timer = setInterval(load, 5 * 60 * 1000);
-    return () => clearInterval(timer);
-  }, []);
+          setMatchesLoaded(true);
 
-  // Reload balls, chat, leaderboard & WebSocket whenever activeMatchId changes
+          live.forEach((m) => {
+            const lastInn = m.score?.[m.score.length - 1];
+            if (!lastInn) return;
+
+            const prev = prevSnapshotsRef.current[m.id];
+            const currentSnap = {
+              runs: lastInn.runs,
+              wickets: lastInn.wickets,
+              overs: lastInn.overs,
+              innings: m.score.length,
+            };
+
+            const { over, ballInOver } = parseOversToOverBall(lastInn.overs);
+            const oversLabel = lastInn.overs || `${over}.${ballInOver} ov`;
+
+            if (!prev) {
+              const seq = Date.now() + Math.floor(Math.random() * 1000);
+              const fallback = `${lastInn.inning} are ${lastInn.runs}/${lastInn.wickets} (${oversLabel}). ${m.status}`;
+              setAiFeedByMatch((feedPrev) => {
+                if ((feedPrev[m.id] || []).length > 0) return feedPrev;
+                return {
+                  ...feedPrev,
+                  [m.id]: [
+                    {
+                      seq,
+                      innings: currentSnap.innings,
+                      over,
+                      ballInOver,
+                      isLegal: true,
+                      runsOffBat: 0,
+                      totalRuns: 0,
+                      isWicket: false,
+                      extraType: null,
+                      batter: lastInn.inning,
+                      bowler: 'Live Snapshot',
+                      commentary: fallback,
+                      isAi: false,
+                    },
+                  ],
+                };
+              });
+              prevSnapshotsRef.current[m.id] = currentSnap;
+              return;
+            }
+
+            const runsDiff = currentSnap.runs - prev.runs;
+            const wicketsDiff = currentSnap.wickets - prev.wickets;
+            const oversChanged = currentSnap.overs !== prev.overs;
+
+            if (runsDiff > 0 || wicketsDiff > 0 || oversChanged) {
+              const seq = Date.now() + Math.floor(Math.random() * 1000);
+              const fallback = buildFallbackCommentary(
+                m,
+                Math.max(0, runsDiff),
+                Math.max(0, wicketsDiff),
+                oversLabel
+              );
+
+              const newEvent = {
+                seq,
+                innings: currentSnap.innings,
+                over,
+                ballInOver,
+                isLegal: true,
+                runsOffBat: Math.max(0, runsDiff),
+                totalRuns: Math.max(0, runsDiff),
+                isWicket: wicketsDiff > 0,
+                extraType: null,
+                batter: lastInn.inning,
+                bowler: 'Live API Diff',
+                commentary: fallback,
+                isAi: false,
+              };
+
+              setAiFeedByMatch((feedPrev) => ({
+                ...feedPrev,
+                [m.id]: [newEvent, ...(feedPrev[m.id] || [])].slice(0, 300),
+              }));
+
+              const prompt = `Write one energetic live cricket commentary line (max 2 sentences) for ${m.name}. Update: ${wicketsDiff > 0 ? 'WICKET fell!' : `+${Math.max(0, runsDiff)} runs scored.`} Score is now ${lastInn.inning} ${currentSnap.runs}/${currentSnap.wickets} (${oversLabel}). Status: ${m.status}.`;
+              generateAiCommentaryForEvent(m, seq, prompt, fallback);
+
+              prevSnapshotsRef.current[m.id] = currentSnap;
+            }
+          });
+
+          if (!forceDemo && (live.length > 0 || upcoming.length > 0 || mapped.length > 0)) {
+            setSelectedMatch((prev) => {
+              const nextMatch = prev
+                ? mapped.find((m) => m.id === prev.id) || live[0] || upcoming[0] || mapped[0]
+                : live[0] || upcoming[0] || mapped[0];
+              if (nextMatch) {
+                try {
+                  localStorage.setItem(LAST_MATCH_KEY, JSON.stringify(nextMatch));
+                } catch {}
+              }
+              return nextMatch;
+            });
+          }
+        })
+        .catch((err) => {
+          console.error('Highlightly fetch failed:', err);
+          setMatchesLoaded(true);
+        });
+    };
+
+    const onVisibilityChange = () => {
+      if (!document.hidden) load();
+    };
+
+    load();
+    const timer = setInterval(load, POLL_INTERVAL_MS);
+    document.addEventListener('visibilitychange', onVisibilityChange);
+
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    };
+  }, [forceDemo]);
+
+  // Reload balls, shared feed, chat, leaderboard & WebSocket whenever activeMatchId changes
   useEffect(() => {
+    if (!activeMatchId) return;
+
     let active = true;
     let reconnectTimer = null;
     lastSeqRef.current = 0;
@@ -128,6 +389,17 @@ export default function App() {
         setBalls(list);
         if (list.length > 0) lastSeqRef.current = list[list.length - 1].seq;
       }).catch(() => {});
+    } else {
+      fetch(`${API_BASE}/api/external/matches/${activeMatchId}/feed`)
+        .then((r) => (r.ok ? r.json() : { events: [] }))
+        .then((d) => {
+          if (!active || !d.events?.length) return;
+          setAiFeedByMatch((prev) => ({
+            ...prev,
+            [activeMatchId]: d.events,
+          }));
+        })
+        .catch(() => {});
     }
 
     api.getChat(activeMatchId).then((d) => {
@@ -163,10 +435,41 @@ export default function App() {
               }
               return [...prev, incoming];
             });
-          } else if (msg.type === 'commentary_update' && activeMatchId === DEMO_MATCH_ID) {
-            setBalls((prev) =>
-              prev.map((b) => (b.seq === msg.seq ? { ...b, commentary: msg.commentary } : b))
+          } else if (msg.type === 'commentary_update') {
+            if (activeMatchId === DEMO_MATCH_ID) {
+              setBalls((prev) =>
+                prev.map((b) =>
+                  b.seq === msg.seq ? { ...b, commentary: msg.commentary } : b
+                )
+              );
+            } else if (msg.matchId === activeMatchId) {
+              setAiFeedByMatch((prev) => ({
+                ...prev,
+                [activeMatchId]: (prev[activeMatchId] || []).map((b) =>
+                  b.seq === msg.seq ? { ...b, commentary: msg.commentary, isAi: true } : b
+                ),
+              }));
+            }
+          } else if (msg.type === 'external_ball' && msg.matchId === activeMatchId) {
+            setAiFeedByMatch((prev) => {
+              const existing = prev[activeMatchId] || [];
+              if (existing.some((e) => e.seq === msg.seq)) return prev;
+              return { ...prev, [activeMatchId]: [msg, ...existing].slice(0, 300) };
+            });
+          } else if (msg.type === 'match_update' && msg.match) {
+            const updated = mapHighlightlyMatch(msg.match);
+            setLiveMatches((prev) =>
+              prev.map((m) => (m.id === updated.id ? updated : m))
             );
+            setSelectedMatch((prev) => {
+              if (prev && prev.id === updated.id) {
+                try {
+                  localStorage.setItem(LAST_MATCH_KEY, JSON.stringify(updated));
+                } catch {}
+                return updated;
+              }
+              return prev;
+            });
           } else if (msg.type === 'chat') {
             setChat((prev) => {
               if (prev.some((m) => m.id === msg.id)) return prev;
@@ -186,11 +489,13 @@ export default function App() {
     return () => {
       active = false;
       clearTimeout(reconnectTimer);
-      wsRef.current?.close();
+      const ws = wsRef.current;
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.close();
+      }
     };
   }, [activeMatchId]);
 
-  // Derived scoreboard for demo match
   const summary = useMemo(() => {
     if (balls.length === 0) {
       return { innings: 1, runs: 0, wickets: 0, over: 0, ball: 0, crr: '0.00', nextOver: 1 };
@@ -206,19 +511,28 @@ export default function App() {
     return { innings: latest.innings, runs, wickets, over, ball, crr, nextOver: over + 1 };
   }, [balls]);
 
-  // Derived innings/over for selected real match (used for Predictions)
   const realSummary = useMemo(() => {
     if (!selectedMatch || !selectedMatch.score || selectedMatch.score.length === 0) {
       return { innings: 1, nextOver: 1 };
     }
     const innings = selectedMatch.score.length;
     const lastInn = selectedMatch.score[innings - 1];
-    const nextOver = Math.floor(Number(lastInn.overs) || 0) + 1;
+    const parsedOvers = parseFloat(String(lastInn.overs).replace(/[^\d.]/g, '')) || 0;
+    const nextOver = Math.floor(parsedOvers) + 1;
     return { innings, nextOver };
   }, [selectedMatch]);
 
-  // Group deliveries strictly by counting 6 legal balls per over
+  const activeFeedBalls = useMemo(() => {
+    if (selectedMatch) {
+      return aiFeedByMatch[selectedMatch.id] || [];
+    }
+    return [...balls].reverse();
+  }, [selectedMatch, aiFeedByMatch, balls]);
+
   const currentOverBalls = useMemo(() => {
+    if (selectedMatch) {
+      return (aiFeedByMatch[selectedMatch.id] || []).slice(0, 6).reverse();
+    }
     if (balls.length === 0) return [];
     const latest = balls[balls.length - 1];
     const innBalls = balls.filter((b) => b.innings === latest.innings);
@@ -238,7 +552,7 @@ export default function App() {
     }
 
     return currentOverGroup;
-  }, [balls]);
+  }, [selectedMatch, aiFeedByMatch, balls]);
 
   const handleAuthSubmit = async (e) => {
     e.preventDefault();
@@ -270,6 +584,7 @@ export default function App() {
       setShowAuthModal(true);
       return;
     }
+    if (!activeMatchId) return;
     setPredStatus({ type: '', text: '' });
     const inn = selectedMatch ? realSummary.innings : summary.innings;
     const ov = selectedMatch ? realSummary.nextOver : summary.nextOver;
@@ -291,6 +606,7 @@ export default function App() {
       setShowAuthModal(true);
       return;
     }
+    if (!activeMatchId) return;
     const text = chatText.trim();
     if (!text) return;
     setChatError('');
@@ -304,6 +620,7 @@ export default function App() {
 
   const handleAsk = async (e) => {
     e.preventDefault();
+    if (!activeMatchId) return;
     const q = question.trim();
     if (!q) return;
     setAskBusy(true);
@@ -320,7 +637,6 @@ export default function App() {
 
   return (
     <div className="app">
-      {/* Header */}
       <header className="topbar">
         <div className="brand">
           <span className={`dot ${connected ? 'live' : ''}`} />
@@ -337,24 +653,37 @@ export default function App() {
         )}
       </header>
 
-      {/* Live Scoreboard */}
       <section className="scoreboard">
         <div className="sb-top">
-          <span>{selectedMatch ? selectedMatch.name : 'IND vs AUS · Demo T5'}</span>
-          <span className={`badge ${selectedMatch ? (selectedMatch.matchEnded ? 'off' : '') : connected ? '' : 'off'}`}>
+          <span>
+            {selectedMatch
+              ? selectedMatch.name
+              : forceDemo || matchesLoaded
+              ? 'IND vs AUS · Demo T5'
+              : 'Loading live match…'}
+          </span>
+          <span
+            className={`badge ${
+              selectedMatch ? (selectedMatch.matchEnded ? 'off' : '') : connected ? '' : 'off'
+            }`}
+          >
             {selectedMatch
               ? selectedMatch.matchEnded
                 ? 'Ended'
-                : selectedMatch.matchStarted
-                ? 'Live API'
-                : 'Upcoming'
+                : selectedMatch.rawStatus === 'In play'
+                ? '● LIVE'
+                : selectedMatch.rawStatus
               : connected
               ? 'Live WS'
-              : 'Reconnecting'}
+              : 'Connecting'}
           </span>
         </div>
 
-        {selectedMatch ? (
+        {!selectedMatch && !matchesLoaded && !forceDemo ? (
+          <div style={{ padding: '18px 0' }} className="score-meta">
+            Loading live match…
+          </div>
+        ) : selectedMatch ? (
           <div>
             <div className="score-meta" style={{ marginBottom: 8 }}>
               {selectedMatch.venue} · {selectedMatch.status}
@@ -379,18 +708,48 @@ export default function App() {
                     </div>
                   </div>
                   <div style={{ textAlign: 'right' }}>
-                    <div style={{ fontWeight: 700, fontSize: 15 }}>{s.overs} ov</div>
+                    <div style={{ fontWeight: 700, fontSize: 15 }}>{s.overs || '-'}</div>
                   </div>
                 </div>
               ))
             )}
-            <button
-              className="btn"
-              style={{ marginTop: 12 }}
-              onClick={() => setSelectedMatch(null)}
-            >
-              ← Back to Demo Ball-by-Ball
-            </button>
+            <div className="recent-balls">
+              <span className="score-meta" style={{ alignSelf: 'center', marginRight: 4 }}>
+                Recent updates:
+              </span>
+              {currentOverBalls.length === 0 ? (
+                <span className="score-meta">Tracking live deltas…</span>
+              ) : (
+                currentOverBalls.map((b) => {
+                  const { label, cls } = ballBadge(b);
+                  return (
+                    <span key={b.seq} className={`ball-pill ${cls}`}>
+                      {label}
+                    </span>
+                  );
+                })
+              )}
+            </div>
+            <div style={{ display: 'flex', gap: 8, marginTop: 12, flexWrap: 'wrap' }}>
+              <button
+                className="btn primary"
+                onClick={handleGenerateAiCommentary}
+                disabled={aiCommentBusy}
+              >
+                <Sparkles size={14} /> {aiCommentBusy ? 'Generating…' : 'AI Commentary Now'}
+              </button>
+              {import.meta.env.DEV && (
+                <button
+                  className="btn"
+                  onClick={() => {
+                    setSelectedMatch(null);
+                    setForceDemo(true);
+                  }}
+                >
+                  ← Demo Simulator
+                </button>
+              )}
+            </div>
           </div>
         ) : (
           <>
@@ -405,7 +764,7 @@ export default function App() {
               </div>
               <div style={{ textAlign: 'right' }}>
                 <div style={{ fontWeight: 700, fontSize: 16 }}>CRR {summary.crr}</div>
-                <div className="score-meta">{balls.length} balls tracked</div>
+                <div className="score-meta">{balls.length} balls tracked · 4.5s pace</div>
               </div>
             </div>
             <div className="recent-balls">
@@ -429,10 +788,12 @@ export default function App() {
         )}
       </section>
 
-      {/* Navigation Tabs */}
       <nav className="tabs">
         <button className={`tab ${tab === 'feed' ? 'active' : ''}`} onClick={() => setTab('feed')}>
           <Activity size={16} /> Live
+        </button>
+        <button className={`tab ${tab === 'real' ? 'active' : ''}`} onClick={() => setTab('real')}>
+          <Globe size={16} /> Scores
         </button>
         <button className={`tab ${tab === 'predict' ? 'active' : ''}`} onClick={() => setTab('predict')}>
           <Trophy size={16} /> Predict
@@ -445,109 +806,93 @@ export default function App() {
         </button>
       </nav>
 
-      {/* Tab Content */}
       <main className="panel">
         {tab === 'feed' && (
           <>
-            {selectedMatch ? (
-              <div className="card">
-                <div style={{ fontWeight: 700, marginBottom: 6 }}>Match Summary & Commentary</div>
-                <div className="muted" style={{ marginBottom: 8 }}>
-                  Free API provides live innings scores & match status (ball-by-ball feed requires a paid tier).
-                </div>
-                <div style={{ fontSize: 14, color: '#334155', marginBottom: 10 }}>
-                  <strong>Status:</strong> {selectedMatch.status}
-                </div>
-                {(selectedMatch.score || []).map((s, idx) => (
-                  <div key={idx} className="lb-row">
-                    <span>{s.inning}</span>
-                    <span style={{ fontWeight: 700, color: '#15803d' }}>
-                      {s.runs}/{s.wickets} ({s.overs} ov)
+            {activeFeedBalls.length === 0 ? (
+              <div className="card muted">
+                {selectedMatch
+                  ? 'Waiting for next score update (polls every 30s + instant WS push), or click "AI Commentary Now" above.'
+                  : matchesLoaded || forceDemo
+                  ? 'Waiting for live deliveries from the simulator…'
+                  : 'Loading live match updates…'}
+              </div>
+            ) : (
+              activeFeedBalls.map((b) => {
+                const { label, cls } = ballBadge(b);
+                return (
+                  <div key={b.seq} className="feed-item">
+                    <span className="over-tag">
+                      {b.over}.{b.ballInOver}
                     </span>
+                    <span className={`ball-pill ${cls}`}>{label}</span>
+                    <div style={{ flex: 1, fontSize: 14 }}>
+                      <div style={{ fontWeight: 600, fontSize: 13, marginBottom: 2 }}>
+                        {b.bowler} → {b.batter}{' '}
+                        {b.isAi && (
+                          <span style={{ color: '#4ade80', fontSize: 11, marginLeft: 4 }}>
+                            ● AI
+                          </span>
+                        )}
+                      </div>
+                      <div style={{ color: '#cbd5e1' }}>{b.commentary}</div>
+                    </div>
+                  </div>
+                );
+              })
+            )}
+
+            {liveMatches.length > 1 && selectedMatch && (
+              <div className="card">
+                <div style={{ fontWeight: 700, marginBottom: 8 }}>Switch Live Match</div>
+                {liveMatches
+                  .filter((m) => m.id !== selectedMatch.id)
+                  .map((m) => (
+                    <div
+                      key={m.id}
+                      onClick={() => {
+                        setForceDemo(false);
+                        setSelectedMatch(m);
+                        window.scrollTo({ top: 0, behavior: 'smooth' });
+                      }}
+                      className="lb-row"
+                      style={{ flexDirection: 'column', gap: 4, cursor: 'pointer', padding: '10px' }}
+                    >
+                      <div style={{ fontWeight: 600, fontSize: 13 }}>{m.name}</div>
+                      <div className="muted">{m.status}</div>
+                    </div>
+                  ))}
+              </div>
+            )}
+
+            {!selectedMatch && upcomingMatches.length > 0 && (
+              <div className="card">
+                <div style={{ fontWeight: 700, marginBottom: 8, display: 'flex', alignItems: 'center', gap: 6 }}>
+                  <Calendar size={15} /> Upcoming Matches
+                </div>
+                {upcomingMatches.slice(0, 5).map((m) => (
+                  <div
+                    key={m.id}
+                    onClick={() => {
+                      setForceDemo(false);
+                      setSelectedMatch(m);
+                      window.scrollTo({ top: 0, behavior: 'smooth' });
+                    }}
+                    className="lb-row"
+                    style={{ flexDirection: 'column', gap: 2, cursor: 'pointer', padding: '10px' }}
+                  >
+                    <div style={{ fontWeight: 600, fontSize: 13 }}>{m.name}</div>
+                    <div className="muted">
+                      {m.venue} · {formatStartTime(m.dateTimeGMT)}
+                    </div>
                   </div>
                 ))}
               </div>
-            ) : (
-              <>
-                {liveMatches.length > 0 && (
-                  <div className="card">
-                    <div style={{ fontWeight: 700, marginBottom: 8 }}>Real Live & Recent Matches</div>
-                    {liveMatches.slice(0, 5).map((m) => (
-                      <div
-                        key={m.id}
-                        onClick={() => {
-                          setSelectedMatch(m);
-                          window.scrollTo({ top: 0, behavior: 'smooth' });
-                        }}
-                        className="lb-row"
-                        style={{ flexDirection: 'column', gap: 4, cursor: 'pointer', padding: '10px' }}
-                      >
-                        <div style={{ fontWeight: 600, fontSize: 13 }}>{m.name}</div>
-                        <div className="muted">{m.status}</div>
-                        {(m.score || []).map((s, idx) => (
-                          <div key={idx} style={{ fontSize: 13, fontWeight: 700, color: '#15803d' }}>
-                            {s.inning}: {s.runs}/{s.wickets} ({s.overs} ov)
-                          </div>
-                        ))}
-                      </div>
-                    ))}
-                  </div>
-                )}
-
-                <div className="card">
-                  <div style={{ fontWeight: 700, marginBottom: 8, display: 'flex', alignItems: 'center', gap: 6 }}>
-                    <Calendar size={15} /> Upcoming Matches
-                  </div>
-                  {upcomingMatches.length === 0 ? (
-                    <div className="muted">No upcoming matches returned by the API right now.</div>
-                  ) : (
-                    upcomingMatches.slice(0, 5).map((m) => (
-                      <div
-                        key={m.id}
-                        onClick={() => {
-                          setSelectedMatch(m);
-                          window.scrollTo({ top: 0, behavior: 'smooth' });
-                        }}
-                        className="lb-row"
-                        style={{ flexDirection: 'column', gap: 2, cursor: 'pointer', padding: '10px' }}
-                      >
-                        <div style={{ fontWeight: 600, fontSize: 13 }}>{m.name}</div>
-                        <div className="muted">
-                          {m.venue} · {formatStartTime(m.dateTimeGMT)}
-                        </div>
-                      </div>
-                    ))
-                  )}
-                </div>
-
-                {balls.length === 0 ? (
-                  <div className="card muted">Waiting for live deliveries from the simulator…</div>
-                ) : (
-                  [...balls]
-                    .reverse()
-                    .slice(0, 25)
-                    .map((b) => {
-                      const { label, cls } = ballBadge(b);
-                      return (
-                        <div key={b.seq} className="feed-item">
-                          <span className="over-tag">
-                            {b.over}.{b.ballInOver}
-                          </span>
-                          <span className={`ball-pill ${cls}`}>{label}</span>
-                          <div style={{ flex: 1, fontSize: 14 }}>
-                            <div style={{ fontWeight: 600, fontSize: 13, marginBottom: 2 }}>
-                              {b.bowler} → {b.batter}
-                            </div>
-                            <div style={{ color: '#334155' }}>{b.commentary}</div>
-                          </div>
-                        </div>
-                      );
-                    })
-                )}
-              </>
             )}
           </>
         )}
+
+        {tab === 'real' && <RealMatches />}
 
         {tab === 'predict' && (
           <>
@@ -668,7 +1013,6 @@ export default function App() {
         )}
       </main>
 
-      {/* Login / Signup Modal */}
       {showAuthModal && (
         <div className="modal-backdrop" onClick={() => setShowAuthModal(false)}>
           <div className="modal" onClick={(e) => e.stopPropagation()}>
