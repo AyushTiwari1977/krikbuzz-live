@@ -13,6 +13,8 @@ import {
 } from 'lucide-react';
 import { api, getStoredUser, setAuth } from './api';
 import RealMatches from './pages/RealMatches';
+import ForgotPassword from './pages/ForgotPassword';
+import ResetPassword from './pages/ResetPassword';
 
 const DEMO_MATCH_ID = 'demo';
 const API_BASE = import.meta.env.VITE_API_URL || 'http://localhost:5000';
@@ -119,7 +121,7 @@ function buildFallbackCommentary(match, runsDiff, wicketsDiff, oversLabel) {
   return `Live update for ${match.name} (${oversLabel}): ${match.status}`;
 }
 
-export default function App() {
+function MainApp() {
   const [user, setUser] = useState(() => getStoredUser());
   const [showAuthModal, setShowAuthModal] = useState(false);
   const [authMode, setAuthMode] = useState('login');
@@ -1048,6 +1050,16 @@ export default function App() {
                 value={authForm.password}
                 onChange={(e) => setAuthForm({ ...authForm, password: e.target.value })}
               />
+              {authMode === 'login' && (
+                <div style={{ textAlign: 'right', marginTop: -4 }}>
+                  <a
+                    href="/forgot-password"
+                    style={{ fontSize: 12, color: '#4ade80', textDecoration: 'none' }}
+                  >
+                    Forgot password?
+                  </a>
+                </div>
+              )}
               {authError && <div className="msg-err">{authError}</div>}
               <button className="btn primary" type="submit" disabled={authBusy} style={{ justifyContent: 'center' }}>
                 {authBusy ? 'Please wait…' : authMode === 'login' ? 'Login' : 'Sign Up'}
@@ -1068,4 +1080,11 @@ export default function App() {
       )}
     </div>
   );
+}
+
+export default function App() {
+  const path = window.location.pathname;
+  if (path === '/forgot-password') return <ForgotPassword />;
+  if (path === '/reset-password') return <ResetPassword />;
+  return <MainApp />;
 }
