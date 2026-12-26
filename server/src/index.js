@@ -12,9 +12,9 @@ const { startDemoSimulator, generateSingleBall } = require('./simulator');
 const app = express();
 const allowedOrigins = [
   'http://localhost:5173',
-  'https://your-vercel-app.vercel.app', // replace with your real Vercel URL
-];
-
+  'https://krikbuzz-live-kohl.vercel.app',
+  process.env.CLIENT_ORIGIN,
+].filter(Boolean); 
 app.use(
   cors({
     origin: (origin, callback) => {
