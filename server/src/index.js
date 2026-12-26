@@ -8,13 +8,144 @@ const pool = require('./db');
 const { signToken, requireAuth, requireAdmin } = require('./auth');
 const { attachWebSocketServer, broadcastToMatch } = require('./wsHub');
 const { startDemoSimulator, generateSingleBall } = require('./simulator');
+const crypto = require('crypto');
+const nodemailer = require('nodemailer');
 
 const app = express();
+
 const allowedOrigins = [
   'http://localhost:5173',
   'https://krikbuzz-live-kohl.vercel.app',
   process.env.CLIENT_ORIGIN,
-].filter(Boolean); 
+]
+  .filter(Boolean)
+  .map((url) => url.replace(/\/$/, ''));
+
+// MUST be BEFORE all routes
+app.use(
+  cors({
+    origin: (origin, callback) => {
+      if (!origin || allowedOrigins.includes(origin)) {
+        return callback(null, true);
+      }
+      return callback(new Error(`CORS blocked for origin: ${origin}`));
+    },
+    credentials: true,
+  })
+);
+app.use(express.json());
+
+const mailTransporter = nodemailer.createTransport({
+  service: 'gmail',
+  auth: {
+    user: process.env.EMAIL_USER,
+    pass: process.env.EMAIL_PASS, // 16-char Gmail App Password (no spaces)
+  },
+});
+
+// POST /api/auth/forgot-password
+app.post('/api/auth/forgot-password', async (req, res) => {
+  try {
+    const email = (req.body.email || '').trim().toLowerCase();
+    if (!email) {
+      return res.status(400).json({ error: 'Please enter your email address.' });
+    }
+
+    const { rows } = await pool.query(
+      'SELECT id, email FROM users WHERE LOWER(email) = $1',
+      [email]
+    );
+
+    if (rows.length === 0) {
+      return res.json({
+        message: 'If an account with that email exists, a reset link has been sent.',
+      });
+    }
+
+    const rawToken = crypto.randomBytes(32).toString('hex');
+    const tokenHash = crypto.createHash('sha256').update(rawToken).digest('hex');
+    const expiresAt = new Date(Date.now() + 15 * 60 * 1000); // 15 minutes
+
+    await pool.query(
+      `UPDATE users
+       SET reset_token_hash = $1, reset_token_expires_at = $2
+       WHERE id = $3`,
+      [tokenHash, expiresAt, rows[0].id]
+    );
+
+    const clientOrigin = (process.env.CLIENT_ORIGIN || 'http://localhost:5173').replace(/\/$/, '');
+    const resetLink = `${clientOrigin}/reset-password?token=${rawToken}`;
+
+    await mailTransporter.sendMail({
+      from: `"Krikbuzz Live" <${process.env.EMAIL_USER}>`,
+      to: rows[0].email,
+      subject: 'Reset your Krikbuzz Live password',
+      html: `
+        <div style="font-family: Arial, sans-serif; background:#09090b; color:#f4f4f5; padding:24px; border-radius:12px;">
+          <h2 style="margin:0 0 12px; color:#22c55e;">Krikbuzz Live</h2>
+          <p>You requested a password reset. Click the button below (valid for 15 minutes):</p>
+          <p style="margin:24px 0;">
+            <a href="${resetLink}" style="background:#22c55e; color:#09090b; padding:12px 20px; border-radius:8px; text-decoration:none; font-weight:bold;">
+              Reset Password
+            </a>
+          </p>
+          <p style="font-size:12px; color:#a1a1aa;">Or copy this link: ${resetLink}</p>
+          <p style="font-size:12px; color:#a1a1aa;">If you didn't request this, you can safely ignore this email.</p>
+        </div>
+      `,
+    });
+
+    return res.json({
+      message: 'If an account with that email exists, a reset link has been sent.',
+    });
+  } catch (err) {
+    console.error('Forgot password error:', err);
+    return res.status(500).json({ error: 'Unable to send reset email right now.' });
+  }
+});
+
+// POST /api/auth/reset-password
+app.post('/api/auth/reset-password', async (req, res) => {
+  try {
+    const { token, newPassword } = req.body;
+    if (!token) {
+      return res.status(400).json({ error: 'Missing reset token.' });
+    }
+    if (!newPassword || newPassword.length < 6) {
+      return res.status(400).json({ error: 'Password must be at least 6 characters.' });
+    }
+
+    const tokenHash = crypto.createHash('sha256').update(token).digest('hex');
+
+    const { rows } = await pool.query(
+      `SELECT id FROM users
+       WHERE reset_token_hash = $1
+         AND reset_token_expires_at > NOW()`,
+      [tokenHash]
+    );
+
+    if (rows.length === 0) {
+      return res.status(400).json({ error: 'Reset link is invalid or has expired.' });
+    }
+
+    const passwordHash = await bcrypt.hash(newPassword, 10);
+
+    await pool.query(
+      `UPDATE users
+       SET password_hash = $1,
+           reset_token_hash = NULL,
+           reset_token_expires_at = NULL
+       WHERE id = $2`,
+      [passwordHash, rows[0].id]
+    );
+
+    return res.json({ message: 'Password updated successfully. You can now log in.' });
+  } catch (err) {
+    console.error('Reset password error:', err);
+    return res.status(500).json({ error: 'Failed to reset password.' });
+  }
+});
+
 app.use(
   cors({
     origin: (origin, callback) => {
