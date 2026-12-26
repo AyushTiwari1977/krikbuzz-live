@@ -9,7 +9,7 @@ const { signToken, requireAuth, requireAdmin } = require('./auth');
 const { attachWebSocketServer, broadcastToMatch } = require('./wsHub');
 const { startDemoSimulator, generateSingleBall } = require('./simulator');
 const crypto = require('crypto');
-const nodemailer = require('nodemailer');
+const { Resend } = require('resend');
 
 const app = express();
 
@@ -21,7 +21,7 @@ const allowedOrigins = [
   .filter(Boolean)
   .map((url) => url.replace(/\/$/, ''));
 
-// MUST be BEFORE all routes
+// MUST be BEFORE all routes (only once)
 app.use(
   cors({
     origin: (origin, callback) => {
@@ -35,18 +35,12 @@ app.use(
 );
 app.use(express.json());
 
-const mailTransporter = nodemailer.createTransport({
-  service: 'gmail',
-  auth: {
-    user: process.env.EMAIL_USER,
-    pass: process.env.EMAIL_PASS, // 16-char Gmail App Password (no spaces)
-  },
-});
+const resend = new Resend(process.env.RESEND_API_KEY);
 
 // POST /api/auth/forgot-password
 app.post('/api/auth/forgot-password', async (req, res) => {
   try {
-    const email = (req.body.email || '').trim().toLowerCase();
+    const email = (req.body?.email || '').trim().toLowerCase();
     if (!email) {
       return res.status(400).json({ error: 'Please enter your email address.' });
     }
@@ -76,8 +70,8 @@ app.post('/api/auth/forgot-password', async (req, res) => {
     const clientOrigin = (process.env.CLIENT_ORIGIN || 'http://localhost:5173').replace(/\/$/, '');
     const resetLink = `${clientOrigin}/reset-password?token=${rawToken}`;
 
-    await mailTransporter.sendMail({
-      from: `"Krikbuzz Live" <${process.env.EMAIL_USER}>`,
+    const { error } = await resend.emails.send({
+      from: 'Krikbuzz Live <onboarding@resend.dev>',
       to: rows[0].email,
       subject: 'Reset your Krikbuzz Live password',
       html: `
@@ -95,19 +89,24 @@ app.post('/api/auth/forgot-password', async (req, res) => {
       `,
     });
 
+    if (error) {
+      console.error('Resend error:', error);
+      return res.status(500).json({ error: error.message || 'Unable to send reset email right now.' });
+    }
+
     return res.json({
       message: 'If an account with that email exists, a reset link has been sent.',
     });
   } catch (err) {
     console.error('Forgot password error:', err);
-    return res.status(500).json({ error: 'Unable to send reset email right now.' });
+    return res.status(500).json({ error: err.message || 'Unable to send reset email right now.' });
   }
 });
 
 // POST /api/auth/reset-password
 app.post('/api/auth/reset-password', async (req, res) => {
   try {
-    const { token, newPassword } = req.body;
+    const { token, newPassword } = req.body || {};
     if (!token) {
       return res.status(400).json({ error: 'Missing reset token.' });
     }
@@ -142,23 +141,9 @@ app.post('/api/auth/reset-password', async (req, res) => {
     return res.json({ message: 'Password updated successfully. You can now log in.' });
   } catch (err) {
     console.error('Reset password error:', err);
-    return res.status(500).json({ error: 'Failed to reset password.' });
+    return res.status(500).json({ error: err.message || 'Failed to reset password.' });
   }
 });
-
-app.use(
-  cors({
-    origin: (origin, callback) => {
-      if (!origin || allowedOrigins.includes(origin)) {
-        return callback(null, true);
-      }
-      return callback(new Error(`CORS blocked for origin: ${origin}`));
-    },
-    credentials: true,
-  })
-);
-app.use(express.json());
-
 app.get('/api/health', (_req, res) => {
   res.json({ status: 'ok' });
 });
